@@ -1,6 +1,6 @@
 # Relintio WAF Protection Agent SDK (Zig)
 
-Official WAF client agent module for the Zig programming language. Compatible with Zig 0.11.x, 0.12.x, and 0.13.x.
+Official WAF client agent module for the Zig programming language. Compatible with Zig 0.13.x.
 
 ## Installation
 
@@ -35,7 +35,7 @@ exe.root_module.addImport("relintio", relintio.module("relintio"));
 
 - **Rules Syncer:** Spawns a background thread to sync rules with the Relintio console keylessly.
 - **Fast Local Match:** In-memory, lock-guarded request validation.
-- **Async Telemetry:** Spawned thread logs telemetry asynchronously.
+- **Safe Telemetry:** Telemetry shares a serialized HTTP client path with rule synchronization.
 
 ## Usage
 
@@ -51,7 +51,8 @@ pub fn main() !void {
     // 1. Initialize Relintio Agent
     var agent = try relintio.Agent.init(allocator, .{
         .license_key = "YOUR_LICENSE_KEY",
-        .api_url = "https://api.relintio.com/api",
+        .domain = "example.com",
+        .api_url = "https://relintio.com/api",
         .sync_interval_seconds = 60,
     });
     defer agent.deinit();

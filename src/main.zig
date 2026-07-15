@@ -2,7 +2,8 @@ const std = @import("std");
 
 pub const AgentConfig = struct {
     license_key: []const u8,
-    api_url: []const u8 = "https://api.relintio.com/api",
+    api_url: []const u8 = "https://relintio.com/api",
+    domain: []const u8 = "",
     sync_interval_seconds: u32 = 60,
 };
 
@@ -24,6 +25,8 @@ pub const Agent = struct {
     config: AgentConfig,
     rules: std.ArrayList(WafRule),
     rules_lock: std.Thread.Mutex,
+    client_lock: std.Thread.Mutex,
+    state_lock: std.Thread.Mutex,
     client: std.http.Client,
     sync_thread: ?std.Thread = null,
     running: bool = false,
@@ -34,12 +37,16 @@ pub const Agent = struct {
             .config = config,
             .rules = std.ArrayList(WafRule).init(allocator),
             .rules_lock = .{},
-            .client = std.http.Client.init(allocator),
+            .client_lock = .{},
+            .state_lock = .{},
+            .client = .{ .allocator = allocator },
         };
     }
 
     pub fn deinit(self: *Agent) void {
+        self.state_lock.lock();
         self.running = false;
+        self.state_lock.unlock();
         if (self.sync_thread) |t| {
             t.join();
         }
@@ -52,38 +59,74 @@ pub const Agent = struct {
             self.allocator.free(rule.action);
         }
         self.rules.deinit();
+        self.client_lock.lock();
         self.client.deinit();
+        self.client_lock.unlock();
     }
 
     pub fn startSync(self: *Agent) !void {
+        self.state_lock.lock();
+        defer self.state_lock.unlock();
+        if (self.running) return;
         self.running = true;
-        self.sync_thread = try std.Thread.spawn(.{}, syncLoop, .{self});
+        self.sync_thread = std.Thread.spawn(.{}, syncLoop, .{self}) catch |err| {
+            self.running = false;
+            return err;
+        };
     }
 
     fn syncLoop(self: *Agent) void {
-        while (self.running) {
+        while (self.isRunning()) {
             self.syncRules() catch {};
-            std.time.sleep(self.config.sync_interval_seconds * std.time.ns_per_s);
+            var waited: u32 = 0;
+            while (waited < self.config.sync_interval_seconds and self.isRunning()) : (waited += 1) {
+                std.time.sleep(std.time.ns_per_s);
+            }
         }
     }
 
+    fn isRunning(self: *Agent) bool {
+        self.state_lock.lock();
+        defer self.state_lock.unlock();
+        return self.running;
+    }
+
     pub fn syncRules(self: *Agent) !void {
-        var uri_buf = try std.fmt.allocPrint(self.allocator, "{s}/rules/sync", .{self.config.api_url});
+        self.client_lock.lock();
+        defer self.client_lock.unlock();
+
+        const uri_buf = try std.fmt.allocPrint(self.allocator, "{s}/agent/verify", .{std.mem.trimRight(u8, self.config.api_url, "/")});
         defer self.allocator.free(uri_buf);
         const uri = try std.Uri.parse(uri_buf);
 
+        const VerifyPayload = struct {
+            license_key: []const u8,
+            domain: []const u8,
+            protocol_version: u8 = 1,
+            agent_kind: []const u8 = "zig",
+            agent_version: []const u8 = "0.1.0",
+            capabilities: [2][]const u8 = .{ "custom_rules", "telemetry" },
+        };
+        var body_buf = std.ArrayList(u8).init(self.allocator);
+        defer body_buf.deinit();
+        try std.json.stringify(VerifyPayload{
+            .license_key = self.config.license_key,
+            .domain = self.config.domain,
+        }, .{}, body_buf.writer());
+
         var server_header_buffer: [1024]u8 = undefined;
-        var req = try self.client.open(.GET, uri, .{
+        var req = try self.client.open(.POST, uri, .{
             .server_header_buffer = &server_header_buffer,
             .headers = .{
-                .authorization = .{ .override = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{self.config.license_key}) },
+                .content_type = .{ .override = "application/json" },
             },
         });
         defer req.deinit();
-        // Clean up the authorization string allocated for the call
-        self.allocator.free(req.headers.authorization.?.override);
 
+        req.transfer_encoding = .{ .content_length = body_buf.items.len };
         try req.send();
+        try req.writeAll(body_buf.items);
+        try req.finish();
         try req.wait();
 
         if (req.response.status == .ok) {
@@ -156,55 +199,57 @@ pub const Agent = struct {
 
     pub fn sendTelemetry(self: *Agent, ip: []const u8, user_agent: []const u8, path: []const u8, result: WafResult) void {
         const TelemetryPayload = struct {
+            license_key: []const u8,
             ip: []const u8,
             user_agent: []const u8,
             path: []const u8,
-            score: i32,
+            risk_score: i32,
             action: []const u8,
-            timestamp: i64,
+            reason_code: []const u8 = "sdk_rule",
+            protocol_version: u8 = 1,
+            agent_kind: []const u8 = "zig",
+            agent_version: []const u8 = "0.1.0",
         };
 
         const payload = TelemetryPayload{
+            .license_key = self.config.license_key,
             .ip = ip,
             .user_agent = user_agent,
             .path = path,
-            .score = result.score,
-            .action = result.action,
-            .timestamp = std.time.timestamp(),
+            .risk_score = @max(0, @min(100, result.score)),
+            .action = if (std.mem.eql(u8, result.action, "allow")) "ALLOW" else if (std.mem.eql(u8, result.action, "challenge")) "CHALLENGE" else "BLOCK",
         };
 
-        // Telemetry is fire-and-forget in a background execution (we spawn a thread to avoid blocking request pipelines)
-        _ = std.Thread.spawn(.{}, struct {
-            fn run(agent_ref: *Agent, p: TelemetryPayload) void {
-                var uri_buf = agent_ref.allocator.allocPrint("{s}/telemetry/log", .{agent_ref.config.api_url}) catch return;
-                defer agent_ref.allocator.free(uri_buf);
-                const uri = std.Uri.parse(uri_buf) catch return;
-
-                var body_buf = std.ArrayList(u8).init(agent_ref.allocator);
-                defer body_buf.deinit();
-                std.json.stringify(p, .{}, body_buf.writer()) catch return;
-
-                var server_header_buffer: [1024]u8 = undefined;
-                var req = agent_ref.client.open(.POST, uri, .{
-                    .server_header_buffer = &server_header_buffer,
-                    .headers = .{
-                        .authorization = .{ .override = agent_ref.allocator.allocPrint("Bearer {s}", .{agent_ref.config.license_key}) catch return },
-                        .content_type = .{ .override = "application/json" },
-                    },
-                }) catch return;
-                defer req.deinit();
-                agent_ref.allocator.free(req.headers.authorization.?.override);
-
-                req.transfer_encoding = .{ .content_length = body_buf.items.len };
-                req.send() catch return;
-                req.writeAll(body_buf.items) catch return;
-                req.finish() catch return;
-                req.wait() catch return;
-            }
-        }.run, .{ self, payload }) catch {};
+        self.postTelemetry(payload) catch {};
     }
 
-    private fn matchValue(self: *Agent, val: []const u8, pattern: []const u8, condition: []const u8) bool {
+    fn postTelemetry(self: *Agent, payload: anytype) !void {
+        self.client_lock.lock();
+        defer self.client_lock.unlock();
+
+        const uri_buf = try std.fmt.allocPrint(self.allocator, "{s}/agent/log", .{std.mem.trimRight(u8, self.config.api_url, "/")});
+        defer self.allocator.free(uri_buf);
+        const uri = try std.Uri.parse(uri_buf);
+
+        var body_buf = std.ArrayList(u8).init(self.allocator);
+        defer body_buf.deinit();
+        try std.json.stringify(payload, .{}, body_buf.writer());
+
+        var server_header_buffer: [1024]u8 = undefined;
+        var req = try self.client.open(.POST, uri, .{
+            .server_header_buffer = &server_header_buffer,
+            .headers = .{ .content_type = .{ .override = "application/json" } },
+        });
+        defer req.deinit();
+
+        req.transfer_encoding = .{ .content_length = body_buf.items.len };
+        try req.send();
+        try req.writeAll(body_buf.items);
+        try req.finish();
+        try req.wait();
+    }
+
+    fn matchValue(self: *Agent, val: []const u8, pattern: []const u8, condition: []const u8) bool {
         _ = self;
         if (std.mem.eql(u8, condition, "equals")) {
             return std.mem.eql(u8, val, pattern);
