@@ -21,6 +21,15 @@ Add the dependency to your `build.zig.zon` manifest:
 }
 ```
 
+## Dashboard Deployment Workflow
+
+1. Open **Dashboard → Deployment**, select **Zig**, and download the prepared starter.
+2. Merge the package dependency and run request assessment before protected handler logic.
+3. Restart the binary, then open one public HTTP endpoint.
+4. Enter that exact URL or public IP endpoint in Relintio and select **Verify target**.
+
+The SDK reports runtime kind `zig` and its version during rule synchronization. Policy revisions are received automatically.
+
 Import it inside your `build.zig` script:
 
 ```zig
@@ -52,8 +61,8 @@ pub fn main() !void {
     var agent = try relintio.Agent.init(allocator, .{
         .license_key = "YOUR_LICENSE_KEY",
         .domain = "example.com",
-        .api_url = "https://relintio.com/api",
-        .sync_interval_seconds = 60,
+        .api_url = "https://api.relintio.com/v1",
+        .sync_interval_seconds = 10,
     });
     defer agent.deinit();
 

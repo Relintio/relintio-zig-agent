@@ -2,9 +2,9 @@ const std = @import("std");
 
 pub const AgentConfig = struct {
     license_key: []const u8,
-    api_url: []const u8 = "https://relintio.com/api",
+    api_url: []const u8 = "https://api.relintio.com/v1",
     domain: []const u8 = "",
-    sync_interval_seconds: u32 = 60,
+    sync_interval_seconds: u32 = 10,
 };
 
 pub const WafRule = struct {
@@ -76,10 +76,19 @@ pub const Agent = struct {
     }
 
     fn syncLoop(self: *Agent) void {
+        var failures: u5 = 0;
         while (self.isRunning()) {
-            self.syncRules() catch {};
+            if (self.syncRules()) |_| {
+                failures = 0;
+            } else |_| {
+                if (failures < 5) failures += 1;
+            }
+            const multiplier: u32 = @as(u32, 1) << failures;
+            const base = @min(@max(self.config.sync_interval_seconds, 10) * multiplier, 300);
+            const jitter = std.crypto.random.intRangeAtMost(u32, 80, 120);
+            const delay = @max((base * jitter) / 100, 8);
             var waited: u32 = 0;
-            while (waited < self.config.sync_interval_seconds and self.isRunning()) : (waited += 1) {
+            while (waited < delay and self.isRunning()) : (waited += 1) {
                 std.time.sleep(std.time.ns_per_s);
             }
         }
