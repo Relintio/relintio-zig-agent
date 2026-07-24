@@ -113,7 +113,7 @@ pub const Agent = struct {
             domain: []const u8,
             protocol_version: u8 = 1,
             agent_kind: []const u8 = "zig",
-            agent_version: []const u8 = "0.1.0",
+            agent_version: []const u8 = "0.1.1",
             capabilities: [2][]const u8 = .{ "custom_rules", "telemetry" },
         };
         var body_buf = std.ArrayList(u8).init(self.allocator);
@@ -217,7 +217,7 @@ pub const Agent = struct {
             reason_code: []const u8 = "sdk_rule",
             protocol_version: u8 = 1,
             agent_kind: []const u8 = "zig",
-            agent_version: []const u8 = "0.1.0",
+            agent_version: []const u8 = "0.1.1",
         };
 
         const payload = TelemetryPayload{
