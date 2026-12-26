@@ -1,7 +1,7 @@
 //! Relintio agent protocol v2 — passport and request signing.
 //!
-//! Implements contracts/agent-protocol-v2.md and is verified against
-//! contracts/passport-v2-vectors.json by the shared conformance suite.
+//! Implements the platform's agent protocol contract and is verified against
+//! the platform's passport conformance vectors by the shared conformance suite.
 //!
 //! Nothing here touches the network: the edge must keep deciding when the
 //! control plane is unreachable, so a passport is verifiable with the licence
@@ -301,7 +301,7 @@ const test_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (K
 const test_lang = "de-DE,de;q=0.9,en;q=0.8";
 const test_now: i64 = 1785000000;
 
-// Expected values copied from contracts/passport-v2-vectors.json. Zig has no
+// Expected values copied from the platform's passport conformance vectors. Zig has no
 // JSON-at-comptime story worth the dependency here, so they are inlined —
 // contracts/README documents that they must be regenerated with the vectors.
 const vec_binding = "7cbda5f0d333ab65";

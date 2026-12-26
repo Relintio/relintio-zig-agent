@@ -8,7 +8,7 @@
 
   <p>
     <a href="https://ziglang.org/download/"><img alt="zig" src="https://img.shields.io/badge/zig-0.13.x-efd420"></a>
-    <a href="./build.zig.zon"><img alt="module" src="https://img.shields.io/badge/module-0.1.1-efd420"></a>
+    <a href="./build.zig.zon"><img alt="module" src="https://img.shields.io/badge/module-0.5.1-efd420"></a>
     <a href="./LICENSE"><img alt="license" src="https://img.shields.io/badge/license-MIT-efd420"></a>
   </p>
 
@@ -55,7 +55,7 @@ Add it to `build.zig.zon`:
 ```zig
 .dependencies = .{
     .relintio = .{
-        .url = "https://github.com/Relintio/relintio-zig-agent/archive/refs/tags/v0.1.1.tar.gz",
+        .url = "https://github.com/Relintio/relintio-zig-agent/archive/refs/tags/v0.5.1.tar.gz",
         // Run `zig build` once and paste the hash it prints.
         .hash = "1220...",
     },
@@ -94,26 +94,22 @@ The licence key is a **secret**. It signs every outbound call and it is the HMAC
 
 `checkRequest` takes the rules mutex, walks the cached rules, and returns a score and an action. It never touches the network and never allocates, so it is safe to call from whatever thread is holding the connection.
 
-Rules are additive. Each one that matches contributes its score and may escalate the action; the totals then decide on their own:
+Rules are additive. Each one that matches contributes its score and may escalate the action. A rule whose own action is `block` blocks; one marked `challenge` escalates unless something already said block.
 
-| Total score | Action |
-| --- | --- |
-| 0–49 | `allow` |
-| 50–99 | `challenge` |
-| 100 or more | `block` |
-
-A rule whose own action is `block` blocks whatever the total says. A rule marked `challenge` escalates unless something already said block.
+A running total escalates on its own as well, which is how two rules that each only ask for a challenge add up to a block. The two rungs it escalates on are not in this package: they are per-licence values delivered under `enforcement.rule_thresholds` in the synced ruleset, along with the score each action is worth. An agent that has not synced yet, or one talking to a control plane that predates the field, escalates nothing and honours each matched rule's own action.
 
 The dashboard assigns 100 to a block rule and 60 to a challenge rule, which has a consequence worth knowing before you write the third rule: **two challenge rules matching the same request add to 120 and block it.** Nothing warns you, and the dashboard still calls both rules challenges.
 
 | `type` | Compared against | Condition |
 | --- | --- | --- |
-| `ip` | client IP | `equals` |
+| `ip` | client IP | `equals` (a bare address, or a CIDR range) |
 | `path` | request path | `contains` |
 | `user_agent` | `User-Agent` header | `contains` |
 | `header` | the request headers you pass in | `contains` |
 
 `contains` is an ASCII case-insensitive search, and so is `equals` — which matters for an IPv6 address written `2001:DB8::1` in the dashboard and sent lowercase on the wire, and is the reason the shared contract settles it that way rather than leaving each runtime to choose.
+
+An `ip` pattern carrying a `/` is a CIDR range rather than a value: `203.0.113.0/24` under `equals` asks whether the client address is inside the range. Both address families work, an address of one family is never inside a range of the other, and a range whose prefix length is out of bounds for its family holds nothing.
 
 A `header` rule carries its own small grammar in the pattern. Without a colon it names a header and tests that it is present with a non-empty value; an empty header is not a signal. With one — `X-Forwarded-Host: evil.example` — the part before names the header and the part after is matched against its value, case-insensitively on both sides, with the whitespace around the colon trimmed. Every value under a repeated name is considered, not just the first.
 
@@ -130,9 +126,17 @@ const result = agent.checkRequestWithHeaders("203.0.113.7", "curl/8.4.0", "/api/
 
 `checkRequest` still exists and still takes three arguments; it is that call with an empty header slice, so a `header` rule cannot match through it.
 
-`regex` is a fourth condition the dashboard does not emit today. There is no regular-expression engine in the standard library, so a rule carrying it is **skipped** — it never matches and never throws. It is not degraded into a substring search, which is what three other SDKs did: a rule that matches something other than what its author wrote is worse than one that does nothing. An unrecognised type or condition fails closed the same way.
+`regex` is a fourth condition the dashboard does not emit today. There is no regular-expression engine in the standard library, so a rule carrying it is **skipped** — it never matches and never throws. It is not degraded into a substring search: a rule that matches something other than what its author wrote is worse than one that does nothing. An unrecognised type or condition fails closed the same way.
 
-`contracts/rule-conditions-v1.json` in the platform repository is the definition all twelve SDKs are held to, and `zig build test` asserts every vector in it, printing the regex ones it skips by name.
+A skipped rule is not silent. Each sync counts the rules whose condition this agent has no engine for, and when that count changes it names each one on `std.log.warn`:
+
+```
+warning: relintio: rule of type 'path' uses the 'regex' condition, which this agent cannot evaluate. It is skipped and will never match. ...
+```
+
+`agent.unsupportedRuleCount()` returns the same number, so you can surface it beside your own health checks rather than watching a log. Non-zero means the dashboard is showing rules this process is not enforcing.
+
+The platform's shared rule-condition contract is the definition all twelve SDKs are held to, and `zig build test` asserts every vector in it, printing the regex ones it skips by name.
 
 `result.action` is a static string — `"allow"`, `"challenge"` or `"block"` — so comparing it with `std.mem.eql` costs nothing and it does not need freeing.
 
@@ -144,7 +148,7 @@ It is reachable as `relintio.passport`, re-exported from `main.zig`. That re-exp
 
 The binding is `sha256(licenceKey|userAgent|acceptLanguage)` truncated to 16 hex characters, over the **raw** header values. Trim them, lowercase them or cap them for logging and this agent computes a different hash from the challenge server, which locks out every visitor who just passed.
 
-It replaced `sha256("verified" + licenceKey)` — one constant string, the same for every visitor of a site, valid for a week. One leaked cookie bypassed the agent until the key was rotated. Tokens in that shape are no longer parsed at all.
+The previous token format is no longer parsed at all, and installs still on it must upgrade.
 
 **`Agent` does not use any of this.** The only part of `passport` the agent itself calls is `signingHeaders`. Verification and minting are primitives for whatever handles your challenge exchange:
 
@@ -195,9 +199,7 @@ X-Relintio-Nonce:     <16–128 chars of [A-Za-z0-9_-]>
 X-Relintio-Signature: v1=<64 hex>
 ```
 
-The signature is `HMAC-SHA256("v1:" + timestamp + ":" + nonce + ":" + sha256(body), licenceKey)`. The server checks the timestamp within ±300 seconds, the nonce unused within 600 seconds for that credential, and the signature in constant time — burning the nonce last, so a forged request cannot consume one the real agent is about to use.
-
-`agent_signature_mode` on the server has three settings. `off` checks nothing. `optional` allows an absent signature but still rejects a bad one, so corrupting the header cannot be used as a downgrade. `required` rejects unsigned ingest with `401`, and is both the default and the steady state.
+The signature is `HMAC-SHA256("v1:" + timestamp + ":" + nonce + ":" + sha256(body), licenceKey)`. The server validates the signature, and rejects a stale timestamp or a reused nonce.
 
 Every call goes through one private `postSigned`, which stringifies the payload once into an `ArrayList` and uses that same slice for the body hash, the `Content-Length` and the socket write. This is the part that is easy to get wrong: signing the payload struct and letting the request re-encode it puts a signature over bytes that never went on the wire, which the server cannot reproduce and the agent cannot see itself doing. An endpoint added around the chokepoint rather than through it does not degrade gracefully; it `401`s, and the edge goes blind.
 
@@ -209,7 +211,7 @@ Every call goes through one private `postSigned`, which stringifies the payload 
 zig build test
 ```
 
-Fourteen tests: three that stand a listener on loopback and recompute the signature from the bytes the agent actually transmitted, one for the scoring engine, and ten conformance tests in `passport.zig` checking binding, mint, verify, ttl clamping and the request signature against `contracts/passport-v2-vectors.json`. The vectors are shared by all twelve SDKs; a failure there means this agent disagrees with the challenge server, which in production means visitors who passed the challenge are blocked by the agent with nothing in any log to explain it.
+Twenty-one tests: three that stand a listener on loopback and recompute the signature from the bytes the agent actually transmitted, one for the scoring engine, and ten conformance tests in `passport.zig` checking binding, mint, verify, ttl clamping and the request signature against the platform's passport conformance vectors. The vectors are shared by all twelve SDKs; a failure there means this agent disagrees with the challenge server, which in production means visitors who passed the challenge are blocked by the agent with nothing in any log to explain it.
 
 The expected values are inlined as constants rather than parsed from the JSON at build time. That is a real cost — they have to be regenerated by hand when the vectors change — and it buys not adding a JSON dependency to a module whose selling point is having none.
 
@@ -217,7 +219,7 @@ The expected values are inlined as constants rather than parsed from the JSON at
 
 **`sendTelemetry` blocks the calling thread.** It performs the HTTP POST inline, under the same mutex the rules syncer uses, so a call from a request handler holds that request open for a full round trip to the control plane and may also wait behind an in-flight sync. Nothing in the module moves it off the hot path for you. Hand it to a worker thread, or accept the latency knowingly.
 
-**Clean traffic is sampled at 1%.** `ALLOW_SAMPLE_RATE` is fixed at `0.01` and must match `UsageMeterService::ALLOW_SAMPLE_RATE` on the platform, which multiplies a reported allow back up by it to estimate real traffic. Reporting every allowed request — which this SDK used to do — inflates the customer's meter a hundredfold against an install of the compiled engine on the same plan. It is a constant rather than a setting for that reason. Blocks, challenges, decoys and slows are never sampled: they are the security record, and the platform counts them at face value.
+**Clean traffic is sampled.** `ALLOW_SAMPLE_RATE` must match the platform's allow-sample rate. The platform multiplies a reported allow back up by that rate to estimate real traffic, so an agent sampling at its own rate reports a number the platform then corrects by the wrong constant, on the customer's bill. It is a constant rather than a setting for that reason. Blocks, challenges, decoys and slows are never sampled: they are the security record, and the platform counts them at face value.
 
 **The agent must not move after `startSync`.** The sync thread is spawned with a `*Agent` pointing at wherever the value lived at that moment. `var agent = try Agent.init(...)` and then passing `&agent` around is fine; copying or returning the struct by value afterwards leaves a thread writing into the old location.
 
@@ -233,7 +235,75 @@ The expected values are inlined as constants rather than parsed from the JSON at
 
 Start in observe mode — call `checkRequest`, log the verdict, act on nothing — and watch a day of real traffic before you enforce. The dashboard shows what the agent scored and why, so the question to settle first is whether the traffic you expect is scored the way you expect.
 
-Run at least one deploy with `agent_signature_mode` at `optional` and the adoption page open. It records which credentials are signing and which are not, and that is the only way to know whether flipping to `required` will take part of the fleet dark.
+Before tightening signature enforcement for your account, run at least one deploy with the adoption page open. It records which credentials are signing and which are not, and that is the only way to know whether tightening will take part of the fleet dark.
+
+## Protection layers
+
+Geo fencing, the VPN and proxy shield, SEO Safety and the Obsidian output layer
+reach this runtime as of this release. Before it they did not: a geo fence saved
+in the dashboard synced to nothing here, enforced nothing, and recorded no event
+saying it had been skipped.
+
+The policy arrives in a `layers` block on `/agent/verify`, and it is **opted into
+rather than pushed**. The agent sends `layers_version` on every sync; a control
+plane that does not recognise the version answers without the block, and an
+agent that does not send it receives the payload it always did. That handshake is
+why upgrading is safe in either direction.
+
+| Layer | Where it sits | What it records |
+| --- | --- | --- |
+| Trap paths | Immediately after the licence's bypass paths | `honeypot` |
+| SEO Safety | After the licence allowlist, before the shared blocklist | `seo_safety`, `seo_disabled_crawler`, `fake_crawler`, `seo_unverified` |
+| Geo fence | Between the shared address list and the shared range list | `geo_soft`, `geo_undetermined` |
+| VPN and proxy shield | After the shared lists, before your own rules | `vpn_proxy`, `vpn_unresolved` |
+| Obsidian | On the response, after the request was allowed | not a decision |
+
+Those reason codes are the same strings every runtime on the fleet writes, so an
+entry in your event log does not say which package produced it. The order is the
+same too, and it is not arbitrary: `contracts/policy-layers-v1.json` in the
+platform repository states it, carries vectors for it, and a cross-runtime suite
+drives those vectors through every agent.
+
+### Fail-open is the rule, not the aspiration
+
+**No layer here blocks, challenges or delays a request because a lookup failed,
+timed out, or because the control plane is unreachable.** Nothing in the decision
+path makes a network call at all. A country and a reverse DNS name are read from
+a cache the agent fills in the background; a miss leaves the fact unresolved, the
+layer stands aside, and the reason it stood aside is recorded rather than
+swallowed. A CDN country header is read first and costs nothing, which is where
+almost all traffic resolves.
+
+Two consequences worth knowing before you rely on either. The first request from
+an address your CDN did not label is served with the country unresolved, so the
+fence does not apply to it; put a country header in front of the agent if that
+matters. And an unresolved country is allowed on **both** geo modes here,
+including an allowlist, and recorded as `geo_undetermined`. The thin-wire agents
+refuse it under an allowlist; this one does not, because refusing there is
+refusing on an answer nobody could give.
+
+### Obsidian
+
+**This agent never sees a response body**, and says so rather than pretending
+otherwise. It is a library, not a middleware: your code owns the socket, builds
+the response and writes the body. So `obsidianCapability()` reports `none`,
+`obsidianInjection()` hands you the markup the policy asks for, and
+`obsidian.injectInto()` applies the same insertion rule the rest of the fleet
+uses, so a page you shape yourself is identical to one shaped elsewhere. The
+inbound half of Obsidian, the trap paths, works here without any help from you.
+
+The trap path and the camouflage class names are derived per licence and arrive
+in the policy; this package holds neither, which is why reading it tells an
+attacker nothing about any one site.
+
+**Two more limits stated plainly.** Zig's standard library has no reverse DNS, so
+this agent cannot look up a PTR record and cannot perform forward-confirmed
+reverse DNS. The geo fence and the trap paths enforce here without help; the VPN
+shield and the SEO verification stand aside and record `vpn_unresolved` and
+`seo_unverified` unless you supply the facts through `checkRequestWithFacts`.
+The agent says so once on the log. The country lookup, where no CDN header is
+present, runs on the sync thread between policy refreshes and never on the
+decision path.
 
 ## Links
 
