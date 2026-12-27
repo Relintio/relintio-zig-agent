@@ -27,7 +27,7 @@ const std = @import("std");
 /// Written to contracts/policy-layers-v1.json.
 
 /// The layer contract this agent implements, echoed on every sync.
-pub const VERSION: i64 = 1;
+pub const VERSION: i64 = 2;
 
 pub const REASON_HONEYPOT = "honeypot";
 pub const REASON_SEO_SAFETY = "seo_safety";
@@ -110,6 +110,21 @@ pub const Layers = struct {
     camouflage_tokens: [][]const u8 = &.{},
     honeypot_plant_path: []const u8 = "",
     honeypot_watch_paths: [][]const u8 = &.{},
+
+    bot_policy_explicit: bool = false,
+    bot_action_search_crawlers: []const u8 = "allow",
+    bot_action_seo_scanners: []const u8 = "allow",
+    bot_action_platform_bots: []const u8 = "allow",
+    bot_action_ai_bots: []const u8 = "log",
+    bot_action_malicious_scanners: []const u8 = "block",
+    bot_action_bad_bots: []const u8 = "challenge",
+    sig_google_search: [][]const u8 = &.{},
+    sig_search_crawlers: [][]const u8 = &.{},
+    sig_seo_scanners: [][]const u8 = &.{},
+    sig_platform_bots: [][]const u8 = &.{},
+    sig_ai_bots: [][]const u8 = &.{},
+    sig_malicious_scanners: [][]const u8 = &.{},
+    sig_bad_bots: [][]const u8 = &.{},
 };
 
 /// One request as the layers see it, with everything that needs resolving
@@ -183,12 +198,58 @@ pub fn honeypot(layers: ?Layers, path: []const u8) ?Verdict {
 ///
 /// Never evaluated for a static asset: a crawler admitted to fetch the page
 /// does not need re-identifying to fetch the stylesheet.
+fn botActionVerdict(action: []const u8, allow_code: []const u8, log_code: []const u8, challenge_code: []const u8, block_code: []const u8) Verdict {
+    if (std.ascii.eqlIgnoreCase(action, "block")) return Verdict{ .action = .block, .reason = block_code };
+    if (std.ascii.eqlIgnoreCase(action, "challenge")) return Verdict{ .action = .block, .reason = challenge_code };
+    if (std.ascii.eqlIgnoreCase(action, "log")) return Verdict{ .action = .allow, .reason = log_code };
+    return Verdict{ .action = .allow, .reason = allow_code };
+}
+
+fn botPolicy(policy: Layers, ranges: anytype, facts: Facts, agent: []const u8) ?Verdict {
+    if (agent.len == 0) return null;
+
+    if (containsAny(agent, policy.sig_malicious_scanners)) {
+        return botActionVerdict(policy.bot_action_malicious_scanners, "malicious_scanner_allow", "malicious_scanner_log", "malicious_scanner_challenge", "malicious_scanner_block");
+    }
+
+    const claims_search = containsAny(agent, policy.sig_google_search) or containsAny(agent, policy.sig_search_crawlers);
+    if (claims_search) {
+        var verified = facts.crawler_verified;
+        if (verified == null and ranges.publishedCrawler(facts.ip)) verified = true;
+        if (verified == null and ranges.confirmedSpoofer(facts.ip)) verified = false;
+        if (verified == null) return Verdict{ .action = .aside, .reason = REASON_SEO_UNVERIFIED };
+        if (verified.?) {
+            return botActionVerdict(policy.bot_action_search_crawlers, "search_crawler_allow", "search_crawler_log", "search_crawler_challenge", "search_crawler_block");
+        }
+        return botActionVerdict(policy.bot_action_bad_bots, "bad_bot_allow", "bad_bot_log", "bad_bot_challenge", "bad_bot_block");
+    }
+
+    if (containsAny(agent, policy.sig_ai_bots)) {
+        return botActionVerdict(policy.bot_action_ai_bots, "ai_bot_allow", "ai_bot_log", "ai_bot_challenge", "ai_bot_block");
+    }
+    if (containsAny(agent, policy.sig_seo_scanners)) {
+        return botActionVerdict(policy.bot_action_seo_scanners, "seo_scanner_allow", "seo_scanner_log", "seo_scanner_challenge", "seo_scanner_block");
+    }
+    if (containsAny(agent, policy.sig_platform_bots)) {
+        return botActionVerdict(policy.bot_action_platform_bots, "platform_bot_allow", "platform_bot_log", "platform_bot_challenge", "platform_bot_block");
+    }
+    if (containsAny(agent, policy.sig_bad_bots)) {
+        return botActionVerdict(policy.bot_action_bad_bots, "bad_bot_allow", "bad_bot_log", "bad_bot_challenge", "bad_bot_block");
+    }
+
+    return null;
+}
+
 pub fn seo(layers: ?Layers, ranges: anytype, facts: Facts, is_static: bool) ?Verdict {
     const policy = layers orelse return null;
     if (is_static) return null;
 
     var buffer: [1024]u8 = undefined;
     const agent = lowered(&buffer, facts.user_agent);
+    if (policy.bot_policy_explicit) {
+        return botPolicy(policy, ranges, facts, agent);
+    }
+
     const claims = containsAny(agent, &CRAWLER_TOKENS);
 
     // The one answer, from whichever evidence has it.
